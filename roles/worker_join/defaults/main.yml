@@ -1,0 +1,2 @@
+---
+control_plane_host: "{{ groups['control_plane'][0] }}"

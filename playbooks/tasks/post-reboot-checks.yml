@@ -1,0 +1,38 @@
+---
+# Checks that every setting survived the reboot.
+- name: Gather facts after the reboot
+  ansible.builtin.setup:
+    gather_subset: [network, hardware]
+
+- name: Read uptime, kubelet state and console sessions
+  ansible.builtin.command: "{{ item }}"
+  loop:
+    - cat /proc/uptime
+    - systemctl is-active kubelet containerd
+    - loginctl list-sessions --no-legend
+  register: after_reboot
+  changed_when: false
+  until: after_reboot.rc == 0 and (item != 'loginctl list-sessions --no-legend' or 'tty1' in after_reboot.stdout)
+  retries: 12
+  delay: 5
+
+- name: Check kernel modules
+  ansible.builtin.stat:
+    path: "/sys/module/{{ item }}"
+  loop: "{{ k8s_kernel_modules }}"
+  register: modules_after_reboot
+
+- name: Verify the node came back exactly as configured
+  ansible.builtin.assert:
+    that:
+      - (after_reboot.results[0].stdout.split()[0] | float) < 900
+      - ansible_facts.default_ipv4.address == node.ip
+      - (ansible_facts.swaptotal_mb | int) == 0
+      - modules_after_reboot.results | map(attribute='stat.exists') | min
+      - after_reboot.results[1].stdout_lines == ['active', 'active']
+      - after_reboot.results[2].stdout is search('\s' ~ node.user ~ '\s+seat0\s+tty1\s')
+    fail_msg: "{{ inventory_hostname | upper }} did not come back as configured"
+    success_msg: >-
+      {{ inventory_hostname | upper }} rebooted (up {{ (after_reboot.results[0].stdout.split()[0] | float / 60) | round(1) }} min):
+      IP {{ ansible_facts.default_ipv4.address }}, swap off, modules loaded, kubelet+containerd active,
+      tty1 auto-logged-in as {{ node.user | upper }}

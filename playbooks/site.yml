@@ -1,0 +1,19 @@
+---
+# =============================================================================
+# site.yml — EVERYTHING in one command:
+#   part 1  01-prepare-vms.yml       start VMs, access, users, SSH, static IPs,
+#                                    Kubernetes prerequisites (swap, modules, sysctl)
+#   part 2  02-deploy-kubernetes.yml containerd, kubeadm/kubelet/kubectl, control
+#                                    plane, Flannel, worker join, validation, NGINX
+#
+#   ./scripts/deploy.sh                    # same thing, with venv + log file
+#   ansible-playbook playbooks/site.yml
+#
+# Idempotent: on a healthy cluster it changes nothing.
+# =============================================================================
+
+- name: Part 1 — prepare the nodes for Kubernetes
+  ansible.builtin.import_playbook: 01-prepare-vms.yml
+
+- name: Part 2 — build and validate the Kubernetes cluster
+  ansible.builtin.import_playbook: 02-deploy-kubernetes.yml

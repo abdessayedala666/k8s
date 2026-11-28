@@ -1,0 +1,88 @@
+---
+# kubernetes_install — kubelet/kubeadm/kubectl from the official pkgs.k8s.io
+# repository, one pinned version on every node, held against upgrades.
+# kube-proxy is NOT installed as a package: kubeadm deploys it as a DaemonSet.
+
+- name: Add the official Kubernetes v{{ kubernetes_minor }} apt repository
+  ansible.builtin.deb822_repository:
+    name: kubernetes
+    types: [deb]
+    uris: ["{{ kubernetes_repo_url }}"]
+    suites: ["/"]
+    signed_by: "{{ kubernetes_repo_url }}Release.key"
+    state: present
+  register: kubernetes_repo
+  become: true
+
+- name: Refresh apt after adding the repository
+  ansible.builtin.apt:
+    update_cache: true
+  when: kubernetes_repo is changed
+  become: true
+
+- name: Install kubelet, kubeadm, kubectl {{ kubernetes_package_version }} and cri-tools (crictl)
+  ansible.builtin.apt:
+    name:
+      - "kubelet={{ kubernetes_package_version }}"
+      - "kubeadm={{ kubernetes_package_version }}"
+      - "kubectl={{ kubernetes_package_version }}"
+      # kubeadm >= 1.3x no longer depends on cri-tools; installed explicitly for crictl
+      - "cri-tools={{ cri_tools_package_version }}"
+    state: present
+    allow_change_held_packages: true
+  become: true
+
+- name: Hold the Kubernetes packages at the pinned version
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop: [kubelet, kubeadm, kubectl, cri-tools]
+  become: true
+
+- name: Point crictl at containerd
+  ansible.builtin.copy:
+    dest: /etc/crictl.yaml
+    mode: "0644"
+    content: |
+      # Managed by Ansible (kubernetes-homelab)
+      runtime-endpoint: {{ cri_socket }}
+      image-endpoint: {{ cri_socket }}
+      timeout: 10
+  become: true
+
+- name: Enable kubelet (it waits for kubeadm init/join before it can run)
+  ansible.builtin.systemd_service:
+    name: kubelet
+    enabled: true
+  become: true
+
+- name: Query the CRI runtime status through crictl
+  ansible.builtin.command: crictl info
+  register: crictl_info
+  changed_when: false
+  become: true
+
+- name: Verify the CRI runtime reports RuntimeReady
+  ansible.builtin.assert:
+    that: >-
+      (crictl_info.stdout | from_json).status.conditions
+      | selectattr('type', 'equalto', 'RuntimeReady') | map(attribute='status') | first | bool
+    fail_msg: "containerd CRI is not ready: {{ (crictl_info.stdout | from_json).status.conditions }}"
+    quiet: true
+
+- name: Read installed versions
+  ansible.builtin.command: "{{ item }}"
+  loop:
+    - kubeadm version -o short
+    - kubelet --version
+    - kubectl version --client -o json
+  register: k8s_versions
+  changed_when: false
+
+- name: Verify every component is v{{ kubernetes_version }}
+  ansible.builtin.assert:
+    that:
+      - k8s_versions.results[0].stdout | trim == 'v' ~ kubernetes_version
+      - k8s_versions.results[1].stdout is search('v' ~ kubernetes_version ~ '$')
+      - (k8s_versions.results[2].stdout | from_json).clientVersion.gitVersion == 'v' ~ kubernetes_version
+    success_msg: "{{ inventory_hostname | upper }}: kubeadm/kubelet/kubectl v{{ kubernetes_version }} (held)"

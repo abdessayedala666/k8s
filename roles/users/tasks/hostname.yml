@@ -1,0 +1,43 @@
+---
+# Hostname must equal the inventory name (and therefore the admin username).
+
+- name: Set the hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+    use: systemd
+  become: true
+
+- name: Update an existing 127.0.1.1 alias (the networking role later replaces it with the static IP)
+  ansible.builtin.replace:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s.*$'
+    replace: "127.0.1.1 {{ inventory_hostname }}"
+    backup: true
+  become: true
+
+- name: Check for cloud-init
+  ansible.builtin.stat:
+    path: /etc/cloud/cloud.cfg.d
+  register: cloud_cfg_dir
+
+- name: Stop cloud-init from resetting the hostname or rewriting /etc/hosts
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-homelab-hostname.cfg
+    mode: "0644"
+    content: |
+      # Managed by Ansible (kubernetes-homelab)
+      preserve_hostname: true
+      manage_etc_hosts: false
+  become: true
+  when: cloud_cfg_dir.stat.exists
+
+- name: Read /etc/hostname
+  ansible.builtin.slurp:
+    src: /etc/hostname
+  register: etc_hostname
+
+- name: Verify /etc/hostname
+  ansible.builtin.assert:
+    that: (etc_hostname.content | b64decode | trim) == inventory_hostname
+    fail_msg: "/etc/hostname does not contain {{ inventory_hostname }}"
+    quiet: true

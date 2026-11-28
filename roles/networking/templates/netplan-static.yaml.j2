@@ -1,0 +1,19 @@
+# Managed by Ansible (kubernetes-homelab) — static address for {{ inventory_hostname }}.
+# Overrides /etc/netplan/50-cloud-init.yaml (netplan merges files in lexical order).
+# Original files are backed up in {{ netplan_backup_dir }}.
+network:
+  version: 2
+  ethernets:
+    {{ primary_interface }}:
+      dhcp4: {{ 'true' if netplan_keep_dhcp else 'false' }}
+      dhcp6: false
+      addresses:
+        - {{ node.ip }}/{{ network_prefix }}
+{% if not netplan_keep_dhcp %}
+      routes:
+        - to: default
+          via: {{ network_gateway }}
+      nameservers:
+        addresses: {{ network_dns_servers | to_json }}
+        search: {{ network_dns_search | to_json }}
+{% endif %}

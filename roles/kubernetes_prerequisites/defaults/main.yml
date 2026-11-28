@@ -1,0 +1,15 @@
+---
+# Ports opened ONLY if ufw is active on a node (it is inactive on stock Ubuntu Server).
+k8s_firewall_ports:
+  control-plane:
+    - {port: "6443", proto: tcp, what: kube-apiserver}
+    - {port: "2379:2380", proto: tcp, what: etcd}
+    - {port: "10257", proto: tcp, what: kube-controller-manager}
+    - {port: "10259", proto: tcp, what: kube-scheduler}
+  worker:
+    - {port: "30000:32767", proto: tcp, what: NodePort services}
+  common:
+    - {port: "22", proto: tcp, what: ssh}
+    - {port: "10250", proto: tcp, what: kubelet}
+    - {port: "10256", proto: tcp, what: kube-proxy health}
+    - {port: "8472", proto: udp, what: flannel vxlan}

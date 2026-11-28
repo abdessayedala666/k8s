@@ -1,0 +1,53 @@
+---
+# Console auto-login: the VMware console (tty1) logs in as the node's admin user
+# automatically at every boot, straight to a shell — no login prompt.
+# SSH is unaffected (key-only). Disable with console_autologin: false.
+#
+# Security note: anyone with access to the VMware console gets a shell as a sudo
+# user (sudo still asks for the password). Acceptable for a local homelab.
+
+- name: Create the getty@tty1 drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/getty@tty1.service.d
+    state: directory
+    mode: "0755"
+  become: true
+  when: console_autologin | bool
+
+- name: Enable tty1 auto-login for {{ node.user }}
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (kubernetes-homelab) — console auto-login on tty1
+      # Same as Ubuntu's getty@.service, plus --autologin and login -f (no password).
+      [Service]
+      ExecStart=
+      ExecStart=-/sbin/agetty -o '-p -f -- \\u' --noclear --autologin {{ node.user }} - $TERM
+  become: true
+  when: console_autologin | bool
+  notify: [Reload systemd units, Restart tty1 getty]
+
+- name: Disable tty1 auto-login
+  ansible.builtin.file:
+    path: /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    state: absent
+  become: true
+  when: not (console_autologin | bool)
+  notify: [Reload systemd units, Restart tty1 getty]
+
+- name: Apply the getty change now
+  ansible.builtin.meta: flush_handlers
+
+- name: Read the effective tty1 getty command line
+  ansible.builtin.command: systemctl show getty@tty1.service -p ExecStart --value
+  register: getty_execstart
+  changed_when: false
+
+- name: Verify the auto-login configuration is active
+  ansible.builtin.assert:
+    that: >-
+      ('--autologin ' ~ node.user) in getty_execstart.stdout
+      if (console_autologin | bool) else '--autologin' not in getty_execstart.stdout
+    success_msg: "{{ inventory_hostname | upper }}: tty1 auto-login {{ 'ON for ' ~ (node.user | upper) if console_autologin | bool else 'OFF' }}"
+    fail_msg: "Unexpected getty@tty1 ExecStart: {{ getty_execstart.stdout }}"

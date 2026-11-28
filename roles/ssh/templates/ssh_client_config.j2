@@ -1,0 +1,8 @@
+{% for name, n in nodes.items() %}
+Host {{ name }} k8s-{{ name }}
+    HostName {{ n.ip }}
+    User {{ n.user }}
+    IdentityFile {{ homelab_ssh_key }}
+    IdentitiesOnly yes
+    UserKnownHostsFile {{ homelab_known_hosts }}
+{% endfor %}

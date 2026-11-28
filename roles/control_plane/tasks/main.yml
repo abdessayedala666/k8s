@@ -1,0 +1,92 @@
+---
+# control_plane — kubeadm init (only on a fresh node), kubeconfig for the admin
+# user, protection of the admin credentials, API readiness check.
+# `--skip-token-print` keeps the bootstrap token out of the output and logs.
+
+- name: Check whether the control plane is already initialised
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: admin_conf
+  become: true
+
+- name: Render the kubeadm configuration
+  ansible.builtin.template:
+    src: kubeadm-init.yaml.j2
+    dest: /etc/kubernetes/kubeadm-init.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+
+- name: Initialise the control plane with kubeadm
+  when: not admin_conf.stat.exists
+  become: true
+  block:
+    - name: Validate the kubeadm configuration
+      ansible.builtin.command: kubeadm config validate --config /etc/kubernetes/kubeadm-init.yaml
+      changed_when: false
+
+    - name: Pre-pull the control-plane images
+      ansible.builtin.command: kubeadm config images pull --config /etc/kubernetes/kubeadm-init.yaml
+      register: images_pull
+      changed_when: "'Pulled' in images_pull.stdout"
+
+    - name: kubeadm init (advertise {{ api_advertise_address }}, pod CIDR {{ pod_network_cidr }})
+      ansible.builtin.command: kubeadm init --config /etc/kubernetes/kubeadm-init.yaml --skip-token-print
+      register: kubeadm_init
+      changed_when: true
+
+    - name: Keep the kubeadm init output on master (root-only)
+      ansible.builtin.copy:
+        dest: /root/kubeadm-init.log
+        content: "{{ kubeadm_init.stdout }}\n{{ kubeadm_init.stderr }}\n"
+        mode: "0600"
+
+    - name: Show the end of the kubeadm init output (token withheld)
+      ansible.builtin.debug:
+        var: kubeadm_init.stdout_lines[-12:]
+
+- name: Protect the admin credentials (root-only)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: [/etc/kubernetes/admin.conf, /etc/kubernetes/super-admin.conf]
+  become: true
+  failed_when: false        # super-admin.conf exists only on kubeadm >= 1.29 control planes
+
+- name: Create ~/.kube for {{ node.user }}
+  ansible.builtin.file:
+    path: "/home/{{ node.user }}/.kube"
+    state: directory
+    owner: "{{ node.user }}"
+    group: "{{ node.user }}"
+    mode: "0700"
+  become: true
+
+- name: Install the kubeconfig for {{ node.user }} (mode 0600)
+  ansible.builtin.copy:
+    src: /etc/kubernetes/admin.conf
+    dest: "/home/{{ node.user }}/.kube/config"
+    remote_src: true
+    owner: "{{ node.user }}"
+    group: "{{ node.user }}"
+    mode: "0600"
+  become: true
+
+- name: Enable kubectl bash completion for {{ node.user }}
+  ansible.builtin.lineinfile:
+    path: "/home/{{ node.user }}/.bashrc"
+    line: "source <(kubectl completion bash)  # kubernetes-homelab"
+    create: false
+  become: true
+
+- name: Wait for the API server to be ready
+  ansible.builtin.command: kubectl get --raw=/readyz
+  register: api_ready
+  until: api_ready.rc == 0 and api_ready.stdout == 'ok'
+  retries: 30
+  delay: 5
+  changed_when: false
+  become: false              # runs as the admin user with ~/.kube/config

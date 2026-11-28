@@ -1,0 +1,56 @@
+---
+# flannel — pinned upstream release manifest, Network checked/forced to the
+# kubeadm pod CIDR, applied with kubectl, rollout verified (plus CoreDNS).
+
+- name: Create the add-ons directory
+  ansible.builtin.file:
+    path: /etc/kubernetes/addons
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Download the Flannel {{ flannel_version }} manifest
+  ansible.builtin.get_url:
+    url: "{{ flannel_manifest_url }}"
+    dest: "/etc/kubernetes/addons/kube-flannel-{{ flannel_version }}.yml"
+    mode: "0644"
+  become: true
+
+- name: Make sure the Flannel network matches the pod CIDR ({{ pod_network_cidr }})
+  ansible.builtin.replace:
+    path: "/etc/kubernetes/addons/kube-flannel-{{ flannel_version }}.yml"
+    regexp: '("Network":\s*)"[^"]+"'
+    replace: '\1"{{ pod_network_cidr }}"'
+  become: true
+
+- name: Read the manifest back
+  ansible.builtin.slurp:
+    src: "/etc/kubernetes/addons/kube-flannel-{{ flannel_version }}.yml"
+  register: flannel_manifest
+  become: true
+
+- name: Verify the Flannel network and image versions
+  ansible.builtin.assert:
+    that:
+      - (flannel_manifest.content | b64decode) is search('"Network":\s*"' ~ (pod_network_cidr | regex_escape) ~ '"')
+      - (flannel_manifest.content | b64decode) is search('flannel:' ~ flannel_version)
+    success_msg: "Flannel {{ flannel_version }} configured for {{ pod_network_cidr }}"
+    quiet: false
+
+- name: Apply the Flannel manifest
+  ansible.builtin.command: kubectl apply -f /etc/kubernetes/addons/kube-flannel-{{ flannel_version }}.yml
+  register: flannel_apply
+  changed_when: flannel_apply.stdout is search('(created|configured)')
+  become: false
+
+- name: Wait for the Flannel DaemonSet to be ready
+  ansible.builtin.command: kubectl -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=300s
+  changed_when: false
+  become: false
+
+- name: Wait for CoreDNS to be ready (needs a working pod network)
+  ansible.builtin.command: kubectl -n kube-system rollout status deployment/coredns --timeout=300s
+  changed_when: false
+  become: false

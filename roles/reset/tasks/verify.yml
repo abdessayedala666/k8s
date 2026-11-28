@@ -1,0 +1,38 @@
+---
+- name: Re-read packages and swap
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Re-read swap facts
+  ansible.builtin.setup:
+    filter: [ansible_swaptotal_mb]
+
+- name: Check that Kubernetes state is gone
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: [/etc/kubernetes, /var/lib/kubelet, /etc/containerd, /var/lib/containerd, /etc/cni, /etc/sysctl.d/99-kubernetes.conf]
+  register: leftovers
+  become: true
+
+- name: Read IP forwarding
+  ansible.builtin.slurp:
+    src: /proc/sys/net/ipv4/ip_forward
+  register: ip_forward_now
+
+- name: Verify the node is back to a pre-Kubernetes state
+  ansible.builtin.assert:
+    that:
+      - reset_packages | select('in', ansible_facts.packages) | list | length == 0
+      - leftovers.results | selectattr('stat.exists') | list | length == 0
+      - (ansible_facts.swaptotal_mb | int) > 0
+      - (ip_forward_now.content | b64decode | trim) == '0'
+    fail_msg: >-
+      Reset incomplete on {{ inventory_hostname | upper }}:
+      packages={{ reset_packages | select('in', ansible_facts.packages) | list }},
+      leftovers={{ leftovers.results | selectattr('stat.exists') | map(attribute='item') | list }},
+      swap_mb={{ ansible_facts.swaptotal_mb }}
+    success_msg: >-
+      {{ inventory_hostname | upper }}: clean — no Kubernetes/containerd packages or state,
+      swap ON ({{ ansible_facts.swaptotal_mb }} MB), ip_forward=0,
+      br_netfilter {{ 'unloaded' if unload_br_netfilter is succeeded and unload_br_netfilter.changed else 'unchanged' }}.
+      Kept: users, SSH keys, static IP, hostname, auto-login.

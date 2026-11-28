@@ -1,0 +1,82 @@
+---
+# =============================================================================
+# 02-deploy-kubernetes.yml — containerd + kubeadm cluster + Flannel + validation
+#
+#   ansible-playbook playbooks/02-deploy-kubernetes.yml
+#   ansible-playbook playbooks/02-deploy-kubernetes.yml --tags validate   # checks + NGINX only
+#
+# Requires playbook 01 to have run (static IPs, SSH keys, prerequisites).
+# Idempotent: kubeadm init / join only run on nodes that are not set up yet.
+# =============================================================================
+
+- name: "A + B | containerd and Kubernetes packages on every node"
+  hosts: k8s_cluster
+  gather_facts: true
+  vars_files:
+    - ../vault/secrets.yml
+  roles:
+    - role: containerd
+      tags: [containerd]
+    - role: kubernetes_install
+      tags: [packages]
+
+- name: "C + D | initialise the control plane and install Flannel"
+  hosts: control_plane
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  roles:
+    - role: control_plane
+      tags: [control_plane]
+    - role: flannel
+      tags: [flannel]
+
+- name: "E | check local join state of the workers"
+  hosts: workers
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Check join state
+      ansible.builtin.include_role:
+        name: worker_join
+        tasks_from: check.yml
+      tags: [join]
+
+- name: "E | prepare join credentials on the control plane"
+  hosts: control_plane
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Create join token if needed
+      ansible.builtin.include_role:
+        name: worker_join
+        tasks_from: token.yml
+      tags: [join]
+
+- name: "E | join the workers"
+  hosts: workers
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  roles:
+    - role: worker_join
+      tags: [join]
+
+- name: "F + validation | nodes, kube-proxy, Flannel, CoreDNS, NGINX demo"
+  hosts: control_plane
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Cluster health (kube-proxy, Flannel, CoreDNS on every node)
+      ansible.builtin.include_role:
+        name: cluster_validation
+      tags: [validate]
+
+    - name: NGINX demo application
+      ansible.builtin.include_role:
+        name: cluster_validation
+        tasks_from: nginx.yml
+      tags: [validate, nginx]

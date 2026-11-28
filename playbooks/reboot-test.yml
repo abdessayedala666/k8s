@@ -1,0 +1,105 @@
+---
+# =============================================================================
+# reboot-test.yml — rolling reboot of the whole cluster, then full validation.
+#   workers one at a time: drain → reboot → Ready → uncordon
+#   then master: reboot → API ready → all nodes Ready
+#   every node after its reboot: static IP, swap off, modules, kubelet, auto-login
+#   finally: cluster health + NGINX tests
+#
+#   ansible-playbook playbooks/reboot-test.yml
+#
+# kubectl runs on master over SSH from the WSL2 controller (no delegation to
+# master, which would mix up per-host connection variables).
+# =============================================================================
+
+- name: "Reboot test | workers, one at a time"
+  hosts: workers
+  serial: 1
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  vars:
+    kubectl_on_master:
+      - ssh
+      - -i
+      - "{{ homelab_ssh_key | expanduser }}"
+      - -o
+      - BatchMode=yes
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - "UserKnownHostsFile={{ homelab_known_hosts | expanduser }}"
+      - "{{ nodes.master.user }}@{{ nodes.master.ip }}"
+      - kubectl
+  tasks:
+    - name: Drain the worker (DaemonSets stay)
+      ansible.builtin.command:
+        argv: "{{ kubectl_on_master + ['drain', inventory_hostname, '--ignore-daemonsets', '--delete-emptydir-data', '--timeout=180s'] }}"
+      changed_when: true
+      delegate_to: localhost
+      become: false
+
+    - name: Reboot the worker
+      ansible.builtin.reboot:
+        msg: "kubernetes-homelab reboot test"
+        reboot_timeout: 600
+      become: true
+
+    - name: Wait until the node is Ready again
+      ansible.builtin.command:
+        argv: "{{ kubectl_on_master + ['wait', '--for=condition=Ready', 'node/' ~ inventory_hostname, '--timeout=300s'] }}"
+      changed_when: false
+      delegate_to: localhost
+      become: false
+
+    - name: Uncordon the worker
+      ansible.builtin.command:
+        argv: "{{ kubectl_on_master + ['uncordon', inventory_hostname] }}"
+      changed_when: true
+      delegate_to: localhost
+      become: false
+
+    - name: Post-reboot node checks
+      ansible.builtin.import_tasks: tasks/post-reboot-checks.yml
+
+- name: "Reboot test | control plane"
+  hosts: control_plane
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Reboot master
+      ansible.builtin.reboot:
+        msg: "kubernetes-homelab reboot test"
+        reboot_timeout: 600
+      become: true
+
+    - name: Wait for the API server
+      ansible.builtin.command: kubectl get --raw=/readyz
+      register: api_ready
+      until: api_ready.rc == 0 and api_ready.stdout == 'ok'
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Wait for every node to be Ready
+      ansible.builtin.command: kubectl wait --for=condition=Ready nodes --all --timeout=300s
+      changed_when: false
+
+    - name: Post-reboot node checks
+      ansible.builtin.import_tasks: tasks/post-reboot-checks.yml
+
+- name: "Reboot test | full cluster validation"
+  hosts: control_plane
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Cluster health
+      ansible.builtin.include_role:
+        name: cluster_validation
+
+    - name: NGINX tests
+      ansible.builtin.include_role:
+        name: cluster_validation
+        tasks_from: nginx.yml

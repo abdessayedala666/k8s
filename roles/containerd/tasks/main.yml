@@ -1,0 +1,132 @@
+---
+# containerd — containerd.io 2.x from Docker's official repository, CRI enabled,
+# runc with SystemdCgroup = true, sandbox image matching kubeadm, held version.
+
+- name: Add Docker's apt repository (provides containerd.io)
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: [deb]
+    uris: ["{{ docker_repo_url }}"]
+    suites: ["{{ ansible_facts.distribution_release }}"]
+    components: [stable]
+    architectures: [amd64]
+    signed_by: "{{ docker_repo_url }}/gpg"
+    state: present
+  register: docker_repo
+  become: true
+
+- name: Refresh apt after adding the repository
+  ansible.builtin.apt:
+    update_cache: true
+  when: docker_repo is changed
+  become: true
+
+- name: Install containerd.io (pinned to {{ containerd_package_version }})
+  ansible.builtin.apt:
+    name: "containerd.io={{ containerd_package_version }}"
+    state: present
+    allow_change_held_packages: true
+  become: true
+  notify: Restart containerd
+
+- name: Hold containerd.io against unexpected upgrades
+  ansible.builtin.dpkg_selections:
+    name: containerd.io
+    selection: hold
+  become: true
+
+# ---------------------------------------------------------------- config
+- name: Check whether /etc/containerd/config.toml is already managed by this project
+  ansible.builtin.command: grep -q 'Managed by Ansible (kubernetes-homelab)' /etc/containerd/config.toml
+  register: containerd_cfg_managed
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Generate the full default configuration (first run only)
+  when: containerd_cfg_managed.rc != 0
+  become: true
+  block:
+    - name: Back up the package-provided config.toml (it disables the CRI plugin)
+      ansible.builtin.copy:
+        src: /etc/containerd/config.toml
+        dest: /etc/containerd/config.toml.package-default
+        remote_src: true
+        force: false
+        mode: "0644"
+      failed_when: false
+
+    - name: Render 'containerd config default'
+      ansible.builtin.command: containerd config default
+      register: containerd_default_cfg
+      changed_when: false
+
+    - name: Write config.toml from the defaults
+      ansible.builtin.copy:
+        dest: /etc/containerd/config.toml
+        mode: "0644"
+        content: |
+          # Managed by Ansible (kubernetes-homelab) — generated from `containerd config default`,
+          # then edited: SystemdCgroup = true, sandbox = {{ pause_image }}
+          {{ containerd_default_cfg.stdout }}
+      notify: Restart containerd
+
+- name: Use the systemd cgroup driver for runc (SystemdCgroup = true)
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: '^(\s*)SystemdCgroup\s*=\s*false'
+    replace: '\1SystemdCgroup = true'
+  become: true
+  notify: Restart containerd
+
+- name: Use the pause image expected by kubeadm {{ kubernetes_version }}
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: '^(\s*)sandbox\s*=\s*.*$'
+    replace: "\\1sandbox = '{{ pause_image }}'"
+  become: true
+  notify: Restart containerd
+
+- name: Read the effective configuration
+  ansible.builtin.slurp:
+    src: /etc/containerd/config.toml
+  register: containerd_cfg
+  become: true
+
+- name: Verify SystemdCgroup and the CRI plugin configuration
+  ansible.builtin.assert:
+    that:
+      - (containerd_cfg.content | b64decode) is search('(?m)^\s*SystemdCgroup = true')
+      - (containerd_cfg.content | b64decode) is not search('(?m)^\s*SystemdCgroup = false')
+      - (containerd_cfg.content | b64decode) is not search('(?m)^disabled_plugins\s*=\s*\[[^\]]*cri')
+      - (containerd_cfg.content | b64decode) is search("(?m)^\s*sandbox = '" ~ pause_image ~ "'")
+    fail_msg: "containerd config.toml is not configured as expected"
+    quiet: true
+
+- name: Enable and start containerd
+  ansible.builtin.systemd_service:
+    name: containerd
+    enabled: true
+    state: started
+  become: true
+
+- name: Apply configuration changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify the CRI plugin is loaded
+  ansible.builtin.command: ctr plugins ls
+  register: ctr_plugins
+  changed_when: false
+  # NB: no \b here — Jinja string literals decode escapes (\b would become a backspace)
+  # (ctr pads every line with trailing spaces, hence \s*$)
+  failed_when: ctr_plugins.stdout is not search('(?m)^io[.]containerd[.]grpc[.]v1\s+cri\s.*\sok\s*$')
+  become: true
+
+- name: Report containerd version
+  ansible.builtin.command: containerd --version
+  register: containerd_version_out
+  changed_when: false
+
+- name: Show containerd version
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname | upper }}: {{ containerd_version_out.stdout }}"

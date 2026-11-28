@@ -1,0 +1,119 @@
+---
+# ssh — OpenSSH server enabled, hardened, and password login disabled ONLY after
+# key login has been verified (fact set by the users role).
+
+- name: Ensure OpenSSH server is installed
+  ansible.builtin.apt:
+    name: openssh-server
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Detect whether SSH uses socket activation (Ubuntu 24.04 default)
+  ansible.builtin.command: systemctl is-enabled ssh.socket
+  register: ssh_socket_enabled
+  changed_when: false
+  failed_when: false
+
+- name: Enable and start SSH
+  ansible.builtin.systemd_service:
+    name: "{{ 'ssh.socket' if (ssh_socket_enabled.stdout | trim) == 'enabled' else 'ssh.service' }}"
+    enabled: true
+    state: started
+  become: true
+
+- name: Refuse to disable password login before key login is verified
+  ansible.builtin.assert:
+    that: homelab_key_login_verified | default(false) | bool
+    fail_msg: "Key-based login has not been verified on {{ inventory_hostname }}; password login stays enabled."
+    quiet: true
+  when: ssh_disable_password_auth | bool
+
+- name: Ensure the sshd privilege-separation directory exists (needed by sshd -t)
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: Install hardened sshd settings (overrides 50-cloud-init.conf; first value wins)
+  ansible.builtin.template:
+    src: 10-homelab.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-homelab.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+    backup: true
+  become: true
+  notify: Restart ssh
+
+- name: Validate the complete sshd configuration
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false
+  become: true
+
+- name: Apply sshd changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify key login still works after the change
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -i
+      - "{{ homelab_ssh_key | expanduser }}"
+      - -o
+      - BatchMode=yes
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - "UserKnownHostsFile={{ homelab_known_hosts | expanduser }}"
+      - "{{ node.user }}@{{ node.ip }}"
+      - "true"
+  changed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Ask the server which authentication methods it still offers
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - PubkeyAuthentication=no
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - "UserKnownHostsFile={{ homelab_known_hosts | expanduser }}"
+      - "{{ node.user }}@{{ node.ip }}"
+      - "true"
+  register: auth_methods
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Verify password authentication is disabled (only publickey offered)
+  ansible.builtin.assert:
+    that: "'Permission denied (publickey)' in auth_methods.stderr"
+    fail_msg: "Server still offers other methods: {{ auth_methods.stderr | trim }}"
+    success_msg: "Only public-key authentication is offered."
+  when: ssh_disable_password_auth | bool
+
+- name: Add SSH host aliases on the WSL2 controller (~/.ssh/config)
+  ansible.builtin.blockinfile:
+    path: "{{ '~/.ssh/config' | expanduser }}"
+    create: true
+    mode: "0600"
+    backup: true
+    insertbefore: BOF
+    marker: "# {mark} kubernetes-homelab (managed by Ansible)"
+    block: "{{ lookup('ansible.builtin.template', 'ssh_client_config.j2') }}"
+  when: ssh_manage_client_config | bool
+  run_once: true
+  delegate_to: localhost
+  become: false

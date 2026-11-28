@@ -1,0 +1,76 @@
+---
+# cluster_validation — runs on the control plane as the admin user.
+# Nodes Ready, CoreDNS / Flannel / kube-proxy healthy on every node.
+
+- name: Label workers with the worker role (shown in `kubectl get nodes`)
+  ansible.builtin.command: kubectl label node {{ item }} node-role.kubernetes.io/worker= --overwrite
+  loop: "{{ groups.workers }}"
+  register: worker_label
+  changed_when: "'not labeled' not in worker_label.stdout"
+
+- name: Wait for every node to be Ready
+  ansible.builtin.command: kubectl wait --for=condition=Ready nodes --all --timeout=600s
+  changed_when: false
+
+- name: Wait for the system DaemonSets and CoreDNS to finish rolling out
+  ansible.builtin.command: kubectl -n {{ item.ns }} rollout status {{ item.kind }} --timeout=300s
+  loop:
+    - {ns: kube-flannel, kind: daemonset/kube-flannel-ds}
+    - {ns: kube-system, kind: daemonset/kube-proxy}
+    - {ns: kube-system, kind: deployment/coredns}
+  loop_control:
+    label: "{{ item.ns }}/{{ item.kind }}"
+  changed_when: false
+
+- name: Read node readiness and the nodes running each system component
+  ansible.builtin.command:
+    argv: "{{ ['kubectl'] + item.args }}"
+  loop:
+    - name: ready
+      args: [get, nodes, -o, 'jsonpath={range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status} {end}']
+    - name: kube-proxy
+      args: [-n, kube-system, get, pods, -l, k8s-app=kube-proxy, --field-selector=status.phase=Running, -o, 'jsonpath={.items[*].spec.nodeName}']
+    - name: flannel
+      args: [-n, kube-flannel, get, pods, -l, app=flannel, --field-selector=status.phase=Running, -o, 'jsonpath={.items[*].spec.nodeName}']
+    - name: coredns
+      args: [-n, kube-system, get, pods, -l, k8s-app=kube-dns, --field-selector=status.phase=Running, -o, 'jsonpath={.items[*].metadata.name}']
+  loop_control:
+    label: "{{ item.name }}"
+  register: cluster_state
+  changed_when: false
+
+- name: Summarise per-component state
+  ansible.builtin.set_fact:
+    node_ready: "{{ dict(cluster_state.results[0].stdout.split() | map('split', '=') | list) }}"
+    proxy_nodes: "{{ cluster_state.results[1].stdout.split() | sort }}"
+    flannel_nodes: "{{ cluster_state.results[2].stdout.split() | sort }}"
+    coredns_running: "{{ cluster_state.results[3].stdout.split() | length }}"
+
+- name: Verify nodes, kube-proxy, Flannel and CoreDNS
+  ansible.builtin.assert:
+    that:
+      - node_ready.keys() | sort == groups.k8s_cluster | sort
+      - node_ready.values() | unique | list == ['True']
+      - proxy_nodes == groups.k8s_cluster | sort
+      - flannel_nodes == groups.k8s_cluster | sort
+      - (coredns_running | int) >= 1
+    fail_msg: >-
+      Cluster not healthy — Ready={{ node_ready | dict2items | map(attribute='value') | list }},
+      kube-proxy on {{ proxy_nodes | map('upper') | list }}, flannel on {{ flannel_nodes | map('upper') | list }},
+      CoreDNS running={{ coredns_running }}
+    success_msg: >-
+      {{ node_ready | length }} nodes Ready; kube-proxy and Flannel Running on
+      {{ proxy_nodes | map('upper') | join(', ') }}; CoreDNS pods Running: {{ coredns_running }}
+
+- name: Show kubectl get nodes -o wide / get pods -A / cluster-info
+  ansible.builtin.command: "{{ item }}"
+  loop:
+    - kubectl get nodes -o wide
+    - kubectl get pods -A -o wide
+    - kubectl cluster-info
+  register: cluster_report
+  changed_when: false
+
+- name: Cluster report
+  ansible.builtin.debug:
+    msg: "{{ cluster_report.results | map(attribute='stdout_lines') | flatten }}"

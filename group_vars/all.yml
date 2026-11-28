@@ -1,0 +1,139 @@
+---
+# =============================================================================
+# kubernetes-homelab — all variables (no secrets here; secrets are in vault/)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# VMware Workstation (used from WSL2 by tasks delegated to localhost)
+# -----------------------------------------------------------------------------
+# true  = nodes are VMware Workstation VMs (start with vmrun, IP via VMware Tools)
+# false = physical machines / already-running hosts: VMware steps are skipped and
+#         nodes are reached at nodes.<name>.bootstrap_ip (first run) or .ip
+manage_vmware: true
+vmrun_path: "/mnt/c/Program Files/VMware/VMware Workstation/vmrun.exe"
+vmrun_host_type: ws
+# gui   = VM opens in the Workstation window (you see any VMware prompt, e.g.
+#         "moved or copied?" on a clone's first boot -> answer "I Copied It")
+# nogui = headless
+vm_start_mode: gui
+vm_tools_wait_retries: 60          # x 5 s = 5 min for VMware Tools to come up
+vm_ip_wait_retries: 36             # x 5 s = 3 min for a guest IPv4 address
+
+# -----------------------------------------------------------------------------
+# Nodes — single source of truth for per-VM settings
+# -----------------------------------------------------------------------------
+nodes:
+  master:
+    ip: 192.168.219.10
+    user: master
+    role: control-plane
+    vmx: 'C:\Users\alaab\Documents\Virtual Machines\master\master.vmx'
+    is_clone: false              # original installation
+  worker1:
+    ip: 192.168.219.11
+    user: worker1
+    role: worker
+    vmx: 'C:\Users\alaab\Documents\Virtual Machines\worker1\worker1.vmx'
+    is_clone: true               # full clone of master -> regenerate machine-id + SSH host keys once
+  worker2:
+    ip: 192.168.219.12
+    user: worker2
+    role: worker
+    vmx: 'C:\Users\alaab\Documents\Virtual Machines\worker2\worker2.vmx'
+    is_clone: true
+
+# Convenience accessor for the current host's entry ({} for the implicit
+# localhost, which also receives group_vars/all).
+node: "{{ nodes.get(inventory_hostname, {}) }}"
+
+# -----------------------------------------------------------------------------
+# Network (VMware VMnet8 / NAT)
+# -----------------------------------------------------------------------------
+network_cidr: 192.168.219.0/24
+network_prefix: 24
+network_gateway: 192.168.219.2
+network_dns_servers: [192.168.219.2]   # VMware NAT DNS proxy
+network_dns_search: [localdomain]
+netplan_file: /etc/netplan/60-homelab-static.yaml
+netplan_backup_dir: /etc/netplan.homelab-backup
+
+# -----------------------------------------------------------------------------
+# Accounts and SSH
+# -----------------------------------------------------------------------------
+# Account created by the Ubuntu installer (identical on all three because the
+# workers are clones). Its password is vault_bootstrap_password.
+bootstrap_user: master
+# Final admin accounts are nodes.<host>.user; passwords in vault_user_passwords.
+admin_groups: [sudo, adm]
+# Remove the installer account from the workers, but ONLY after the new admin
+# account has been verified (key login + sudo). Irreversible. Chosen by the user
+# on 2026-11-28. Never applies to master, where installer account == admin account.
+remove_bootstrap_user: true
+
+homelab_ssh_key: "~/.ssh/k8s-homelab_ed25519"
+homelab_known_hosts: "~/.ssh/k8s-homelab_known_hosts"
+# Password SSH login is disabled ONLY after key login has been verified.
+ssh_disable_password_auth: true
+# Managed "Host" aliases written to ~/.ssh/config on the WSL controller.
+ssh_manage_client_config: true
+# VMware console (tty1) logs in automatically as the node's admin user at boot,
+# landing directly on a shell. SSH stays key-only. Set false to restore the prompt.
+console_autologin: true
+
+# -----------------------------------------------------------------------------
+# Connection defaults (playbook 01 overrides these during the first bootstrap)
+# -----------------------------------------------------------------------------
+# (defaults keep the implicit localhost — used for vmrun tasks — working)
+ansible_host: "{{ node.ip | default(inventory_hostname) }}"
+ansible_user: "{{ node.user | default(lookup('ansible.builtin.env', 'USER')) }}"
+ansible_ssh_private_key_file: "{{ homelab_ssh_key }}"
+ansible_become_password: "{{ vault_user_passwords[inventory_hostname] | default(omit) }}"
+
+# -----------------------------------------------------------------------------
+# Kubernetes
+# -----------------------------------------------------------------------------
+cluster_name: homelab
+kubernetes_minor: "1.37"
+kubernetes_version: "1.37.3"
+kubernetes_package_version: "1.37.3-1.1"
+cri_tools_package_version: "1.37.0-1.1"     # crictl, same minor as Kubernetes
+kubernetes_repo_url: "https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_minor }}/deb/"
+api_advertise_address: "{{ nodes.master.ip }}"
+api_port: 6443
+pod_network_cidr: 10.244.0.0/16
+service_cidr: 10.96.0.0/12
+kubeadm_api_version: kubeadm.k8s.io/v1beta4
+cri_socket: unix:///run/containerd/containerd.sock
+pause_image: registry.k8s.io/pause:3.10.2
+
+# containerd (Docker's official repository; Kubernetes >= 1.36 needs containerd 2.x)
+containerd_package_version: "2.4.2*"
+docker_repo_url: https://download.docker.com/linux/ubuntu
+
+# Flannel CNI
+flannel_version: v0.28.11
+flannel_manifest_url: "https://github.com/flannel-io/flannel/releases/download/{{ flannel_version }}/kube-flannel.yml"
+
+# Demo workload used for validation
+nginx_demo_namespace: homelab-demo
+nginx_demo_image: nginx:1.30-alpine
+nginx_demo_replicas: 3
+nginx_demo_nodeport: 30080
+
+# Kubernetes prerequisites
+k8s_kernel_modules: [overlay, br_netfilter]
+k8s_sysctl:
+  net.bridge.bridge-nf-call-iptables: 1
+  net.bridge.bridge-nf-call-ip6tables: 1
+  net.ipv4.ip_forward: 1
+k8s_base_packages:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - gpg
+  - python3-debian       # required by ansible.builtin.deb822_repository
+  - socat
+  - conntrack
+  - ipset
+  - jq
+  - bash-completion

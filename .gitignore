@@ -1,0 +1,37 @@
+# Never commit secrets or local state (this repository is public).
+
+# Vault: even the encrypted secrets file stays local — create it per machine with
+# scripts/create-vault.sh. Only the structure example is committed.
+vault/*
+!vault/secrets.example.yml
+
+# Run logs (may contain host details)
+logs/
+*.log
+*.retry
+
+# Vault keys, decrypted files
+.vault-pass*
+vault-pass*
+*.plain
+*.decrypted*
+
+# Kubeconfigs / admin credentials
+admin.conf
+super-admin.conf
+kubeconfig*
+*.kubeconfig
+.kube/
+
+# SSH keys
+id_*
+*_ed25519
+*_ed25519.pub
+*.pem
+
+# Local Ansible / Python artefacts
+.ansible/
+fetched/
+__pycache__/
+*.pyc
+.venv/

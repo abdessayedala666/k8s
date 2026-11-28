@@ -1,0 +1,137 @@
+---
+# vm_bootstrap — runs once per node (the play uses `serial: 1`).
+#  1. (VMware only) start the existing VM with vmrun if needed, wait for VMware
+#     Tools, discover the guest IP
+#  2. make sure SSH answers (VMware Tools guest-ops fallback on VMs)
+#  3. pick the connection: homelab key as final user, else installer password
+#  4. clones only: regenerate machine-id + SSH host keys (once); set hostname
+# With manage_vmware: false (physical machines) step 1 is skipped and the node is
+# reached at nodes.<name>.bootstrap_ip (first run) or nodes.<name>.ip.
+# Controller-side tasks run on WSL2: delegate_to localhost, become false.
+
+- name: Start the VM and discover its address (VMware Workstation)
+  ansible.builtin.import_tasks: vmware.yml
+  when: manage_vmware | bool
+
+- name: Probe the static address for SSH (already bootstrapped?)
+  ansible.builtin.command:
+    argv: [timeout, "3", bash, -c, "</dev/tcp/{{ node.ip }}/22"]
+  register: static_probe
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Choose the bootstrap address
+  ansible.builtin.set_fact:
+    bootstrap_address: >-
+      {{ node.ip if static_probe.rc == 0
+         else ((guest_ip.stdout | default(node.ip) | trim) if manage_vmware | bool
+               else (node.bootstrap_ip | default(node.ip))) }}
+
+- name: Report node state
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname | upper }}:
+      {{ ('VM ' ~ ('already running' if vm_was_running else 'started') ~ ', VMware Tools running, ') if manage_vmware | bool else 'machine ' }}reachable at {{ bootstrap_address }}
+      ({{ 'static IP' if bootstrap_address == node.ip else 'temporary address — will move to ' ~ node.ip }})
+
+- name: Wait up to 60 s for SSH on the bootstrap address (sshd can start after VMware Tools)
+  ansible.builtin.command:
+    argv: [timeout, "5", bash, -c, "</dev/tcp/{{ bootstrap_address }}/22"]
+  register: ssh_probe
+  until: ssh_probe.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Install OpenSSH through VMware Tools guest operations (VMs, only if SSH is not reachable)
+  ansible.builtin.include_tasks: guest_ops_ssh.yml
+  when:
+    - ssh_probe.rc != 0
+    - manage_vmware | bool
+
+- name: Stop if SSH is not reachable on a physical machine
+  ansible.builtin.fail:
+    msg: >-
+      SSH does not answer on {{ bootstrap_address }} ({{ inventory_hostname | upper }}).
+      On the machine's console run: sudo apt install -y openssh-server
+  when:
+    - ssh_probe.rc != 0
+    - not (manage_vmware | bool)
+
+- name: Forget any old host key cached for the temporary address
+  ansible.builtin.known_hosts:
+    path: "{{ homelab_known_hosts | expanduser }}"
+    name: "{{ bootstrap_address }}"
+    state: absent
+  when: bootstrap_address != node.ip
+  delegate_to: localhost
+  become: false
+
+- name: Test key-based login as the final admin user
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -i
+      - "{{ homelab_ssh_key | expanduser }}"
+      - -o
+      - BatchMode=yes
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - ConnectTimeout=5
+      - -o
+      - StrictHostKeyChecking=accept-new
+      - -o
+      - "UserKnownHostsFile={{ homelab_known_hosts | expanduser }}"
+      - "{{ node.user }}@{{ bootstrap_address }}"
+      - "true"
+  register: key_login
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Connect with the homelab SSH key as the final admin user
+  ansible.builtin.set_fact:
+    ansible_host: "{{ bootstrap_address }}"
+    ansible_user: "{{ node.user }}"
+    ansible_password: ""
+    ansible_become_password: "{{ vault_user_passwords[inventory_hostname] }}"
+    homelab_auth: key
+  when: key_login.rc == 0
+  no_log: true
+
+- name: Connect with the installer account password (first bootstrap only)
+  ansible.builtin.set_fact:
+    ansible_host: "{{ bootstrap_address }}"
+    ansible_user: "{{ bootstrap_user }}"
+    ansible_password: "{{ vault_bootstrap_password }}"
+    ansible_become_password: "{{ vault_bootstrap_password }}"
+    homelab_auth: password
+  when: key_login.rc != 0
+  no_log: true
+
+- name: Report connection method
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname | upper }}: connecting with {{ 'SSH key as the final admin user' if homelab_auth == 'key' else 'password as the installer account (first run)' }}"
+
+- name: Wait for a working Ansible connection
+  ansible.builtin.wait_for_connection:
+    timeout: 120
+
+- name: Gather facts
+  ansible.builtin.setup:
+
+- name: Regenerate cloned machine identity
+  ansible.builtin.include_tasks: identity.yml
+  when: node.is_clone | default(false) | bool
+
+- name: Set hostname
+  ansible.builtin.include_role:
+    name: users
+    tasks_from: hostname.yml

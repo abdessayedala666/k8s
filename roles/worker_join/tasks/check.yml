@@ -1,0 +1,11 @@
+---
+# Runs on each worker: is this node already joined locally?
+- name: Check for an existing kubelet kubeconfig (node already joined)
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_conf
+  become: true
+
+- name: Record local join state
+  ansible.builtin.set_fact:
+    worker_locally_joined: "{{ kubelet_conf.stat.exists }}"

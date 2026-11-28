@@ -1,0 +1,36 @@
+---
+# =============================================================================
+# reset.yml — DESTRUCTIVE: wipe the Kubernetes cluster AND the Kubernetes
+# preparation from all nodes, so `playbooks/site.yml` can rebuild from scratch.
+#
+#   ./scripts/reset.sh                                       # asks for confirmation
+#   ansible-playbook playbooks/reset.yml -e confirm_reset=yes
+#
+# Removes : cluster (kubeadm reset), containerd/kubelet/kubeadm/kubectl/cri-tools,
+#           Docker + Kubernetes apt repos and keys, CNI/Flannel state, kube-proxy
+#           iptables rules, kubeconfigs, NGINX demo; swap back on, module/sysctl
+#           drop-ins removed.
+# Keeps   : the VMs, admin users, SSH keys and hardening, hostnames, static IPs,
+#           /etc/hosts, machine identity, console auto-login (the "access layer").
+# =============================================================================
+
+- name: "Safety | refuse to run without explicit confirmation"
+  hosts: k8s_cluster
+  gather_facts: false
+  tasks:
+    - name: Require -e confirm_reset=yes
+      ansible.builtin.assert:
+        that: (confirm_reset | default('')) == 'yes'
+        fail_msg: >-
+          This DESTROYS the Kubernetes cluster on every node.
+          Re-run with:  ansible-playbook playbooks/reset.yml -e confirm_reset=yes
+        quiet: true
+      run_once: true
+
+- name: "Reset | cluster layer + Kubernetes preparation (all nodes)"
+  hosts: k8s_cluster
+  gather_facts: true
+  vars_files:
+    - ../vault/secrets.yml
+  roles:
+    - reset

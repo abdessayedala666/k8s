@@ -1,0 +1,124 @@
+---
+- name: Read installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: kubeadm reset (removes static pods, etcd data, certificates, kubelet state)
+  ansible.builtin.command: kubeadm reset --force --cri-socket {{ cri_socket }}
+  when: "'kubeadm' in ansible_facts.packages"
+  changed_when: true
+  become: true
+
+- name: Stop and disable kubelet
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: stopped
+    enabled: false
+  when: "'kubelet' in ansible_facts.packages"
+  become: true
+
+- name: Find mounts left under kubelet / containerd directories
+  ansible.builtin.command: findmnt -rn -o TARGET
+  register: mounts
+  changed_when: false
+
+- name: Unmount leftover kubelet / containerd mounts
+  ansible.builtin.command: umount -l {{ item }}
+  loop: "{{ mounts.stdout_lines | select('match', '^/(var/lib/kubelet|run/containerd|var/lib/containerd)/') | sort | reverse | list }}"
+  changed_when: true
+  become: true
+
+- name: Remove Flannel / CNI network interfaces
+  ansible.builtin.command: ip link delete {{ item }}
+  loop: [cni0, flannel.1]
+  when: item in ansible_facts.interfaces
+  changed_when: true
+  become: true
+
+- name: Check the host firewall before touching iptables
+  ansible.builtin.command: ufw status
+  register: reset_ufw
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Flush the iptables / ip6tables rules created by kube-proxy and Flannel
+  ansible.builtin.command: "{{ item }}"
+  loop:
+    - iptables -F
+    - iptables -X
+    - iptables -t nat -F
+    - iptables -t nat -X
+    - iptables -t mangle -F
+    - iptables -t mangle -X
+    - iptables -t raw -F
+    - iptables -t raw -X
+    - ip6tables -F
+    - ip6tables -X
+    - ip6tables -t nat -F
+    - ip6tables -t nat -X
+    - ip6tables -t mangle -F
+    - ip6tables -t mangle -X
+  when: "'Status: active' not in reset_ufw.stdout"   # never wipe an active ufw ruleset
+  changed_when: true
+  become: true
+
+- name: Release the package holds
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: install
+  loop: "{{ reset_packages | select('in', ansible_facts.packages) | list }}"
+  become: true
+
+- name: Purge Kubernetes and containerd packages
+  ansible.builtin.apt:
+    name: "{{ reset_packages }}"
+    state: absent
+    purge: true
+  become: true
+
+- name: Remove Kubernetes / CNI / containerd state and generated files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/kubernetes
+    - /var/lib/kubelet
+    - /var/lib/etcd
+    - /etc/cni
+    - /var/lib/cni
+    - /opt/cni
+    - /run/flannel
+    - /etc/containerd
+    - /var/lib/containerd
+    - /etc/crictl.yaml
+    - /root/.kube
+    - /root/kubeadm-init.log
+    - "/home/{{ node.user }}/.kube"
+    - "/home/{{ node.user }}/nginx-demo.yaml"
+    - /var/log/pods
+    - /var/log/containers
+  become: true
+
+- name: Remove the kubectl completion line from the admin user's .bashrc
+  ansible.builtin.lineinfile:
+    path: "/home/{{ node.user }}/.bashrc"
+    line: "source <(kubectl completion bash)  # kubernetes-homelab"
+    state: absent
+  become: true
+
+- name: Remove the Docker and Kubernetes apt repositories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/sources.list.d/docker.sources
+    - /etc/apt/sources.list.d/kubernetes.sources
+    - /etc/apt/keyrings/docker.asc
+    - /etc/apt/keyrings/kubernetes.asc
+  become: true
+
+- name: Refresh apt after removing the repositories
+  ansible.builtin.apt:
+    update_cache: true
+  become: true

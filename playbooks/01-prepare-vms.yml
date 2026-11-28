@@ -1,0 +1,227 @@
+---
+# =============================================================================
+# 01-prepare-vms.yml — prepare the three EXISTING Ubuntu VMs for Kubernetes
+#
+#   cd ~/projects/k8s/kubernetes-homelab
+#   source ~/.venvs/ansible-homelab/bin/activate
+#   ansible-playbook playbooks/01-prepare-vms.yml
+#
+# Safe to re-run: every step is idempotent. VMware hardware is never modified;
+# VMs are never created, cloned, deleted or reinstalled.
+#
+# Execution order (adapted from A–E for the cloned VMs, see README):
+#   Preflight : controller checks, unique MACs in the .vmx files
+#   A + D     : ONE VM AT A TIME (workers first): start with vmrun, discover IP,
+#               connect, regenerate cloned identity, move to the static IP
+#   B + C + E : all nodes: users/hostnames, SSH hardening, k8s prerequisites
+#   Verify    : hostname, user, IP, MAC, SSH, sudo, swap, modules, sysctls
+# =============================================================================
+
+- name: "Preflight | controller and VMware checks"
+  hosts: k8s_cluster
+  gather_facts: false
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Verify the controller is WSL2
+      ansible.builtin.assert:
+        that: lookup('ansible.builtin.file', '/proc/version') is search('microsoft')
+        fail_msg: This playbook must run inside WSL2.
+        quiet: true
+      run_once: true
+
+    - name: Verify vmrun.exe and the homelab SSH key exist
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: >-
+        {{ ([vmrun_path] if manage_vmware | bool else [])
+           + [homelab_ssh_key | expanduser, (homelab_ssh_key | expanduser) ~ '.pub'] }}
+      register: controller_files
+      run_once: true
+      delegate_to: localhost
+
+    - name: Fail if a controller prerequisite is missing
+      ansible.builtin.assert:
+        that: controller_files.results | map(attribute='stat.exists') | min
+        fail_msg: "Missing: {{ controller_files.results | rejectattr('stat.exists') | map(attribute='item') | list }} — run scripts/setup-controller.sh"
+        quiet: true
+      run_once: true
+
+    - name: Verify the vault is loaded
+      ansible.builtin.assert:
+        that:
+          - vault_bootstrap_password is defined
+          - inventory_hostname in vault_user_passwords
+          - inventory_hostname in vault_password_salts
+        fail_msg: "vault/secrets.yml is incomplete — run scripts/create-vault.sh"
+        quiet: true
+      no_log: true
+
+    - name: Verify vmrun can talk to VMware Workstation
+      ansible.builtin.command:
+        argv: ["{{ vmrun_path }}", -T, "{{ vmrun_host_type }}", list]
+        chdir: /mnt/c
+      changed_when: false
+      when: manage_vmware | bool
+      run_once: true
+      delegate_to: localhost
+
+    - name: Resolve the WSL paths of all VMX files
+      ansible.builtin.command:
+        argv: [wslpath, -u, "{{ item.value.vmx }}"]
+      loop: "{{ nodes | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: vmx_paths
+      changed_when: false
+      when: manage_vmware | bool
+      run_once: true
+      delegate_to: localhost
+
+    - name: Read the configured MAC address of every VM (read-only)
+      ansible.builtin.set_fact:
+        vmx_macs: >-
+          {{ vmx_macs | default({}) | combine({item.item.key:
+               ((eth.address if eth.addressType | default('') == 'static' else eth.generatedAddress) | lower)}) }}
+      vars:
+        # {'addressType': 'generated'|'static', 'address': ..., 'generatedAddress': ...}
+        eth: "{{ lookup('ansible.builtin.file', item.stdout) | regex_findall('(?m)^ethernet0[.](address|generatedAddress|addressType) = .([^\"]+).') | community.general.dict }}"
+      loop: "{{ vmx_paths.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when: manage_vmware | bool
+      run_once: true
+
+    - name: Verify that all three MAC addresses are different
+      ansible.builtin.assert:
+        that: (vmx_macs.values() | unique | length) == (nodes | length)
+        fail_msg: "Duplicate MAC addresses in the .vmx files: {{ vmx_macs }} — fix in VMware (Network Adapter > Advanced > Generate)"
+        success_msg: "Unique MACs: {{ vmx_macs | dict2items | map(attribute='value') | join(', ') }}"
+      when: manage_vmware | bool
+      run_once: true
+
+- name: "A + D | start, connect, fix cloned identity, static IP — one VM at a time"
+  hosts: k8s_cluster
+  gather_facts: false
+  serial: 1
+  order: inventory            # worker1, worker2, master (see inventory/hosts.ini)
+  vars_files:
+    - ../vault/secrets.yml
+  roles:
+    - vm_bootstrap
+    - networking
+  post_tasks:
+    - name: Reboot clones whose machine identity was regenerated
+      ansible.builtin.reboot:
+        msg: "kubernetes-homelab: reboot after machine-id regeneration"
+        reboot_timeout: 600
+      become: true
+      when: identity_regenerated | default(false) | bool
+
+    - name: Re-check the static address after the reboot
+      ansible.builtin.setup:
+        gather_subset: [network]
+      when: identity_regenerated | default(false) | bool
+
+    - name: Verify the node came back on its static address
+      ansible.builtin.assert:
+        that: ansible_facts.default_ipv4.address == node.ip
+        quiet: true
+      when: identity_regenerated | default(false) | bool
+
+- name: "B + C + E | users and hostnames, SSH, Kubernetes prerequisites"
+  hosts: k8s_cluster
+  gather_facts: true
+  vars_files:
+    - ../vault/secrets.yml
+  roles:
+    - users
+    - ssh
+    - kubernetes_prerequisites
+
+- name: "Verify | final state of every node"
+  hosts: k8s_cluster
+  gather_facts: true
+  vars_files:
+    - ../vault/secrets.yml
+  tasks:
+    - name: Read machine identity
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: [/etc/machine-id, /sys/class/dmi/id/product_uuid]
+      register: identity_files
+      become: true
+
+    - name: Resolve every node by hostname
+      ansible.builtin.command: getent ahostsv4 {{ item.key }}
+      loop: "{{ nodes | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: name_resolution
+      changed_when: false
+
+    - name: Ping every node by hostname
+      ansible.builtin.command: ping -c1 -W2 {{ item.key }}
+      loop: "{{ nodes | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      changed_when: false
+
+    - name: Verify sudo
+      ansible.builtin.command: id -u
+      register: sudo_check
+      changed_when: false
+      become: true
+
+    - name: Look up the installer account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ bootstrap_user }}"
+        fail_key: false
+
+    - name: Verify the installer account is gone from the workers (when removal is enabled)
+      ansible.builtin.assert:
+        that: ansible_facts.getent_passwd[bootstrap_user] is none
+        fail_msg: "Installer account still present on {{ inventory_hostname | upper }}"
+        success_msg: "{{ inventory_hostname | upper }}: installer account removed"
+      when:
+        - remove_bootstrap_user | bool
+        - node.user != bootstrap_user
+
+    - name: Record node facts
+      ansible.builtin.set_fact:
+        report_machine_id: "{{ identity_files.results[0].content | b64decode | trim }}"
+        report_product_uuid: "{{ identity_files.results[1].content | b64decode | trim | lower }}"
+        report_mac: "{{ ansible_facts.default_ipv4.macaddress | lower }}"
+
+    - name: Verify node state
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - ansible_facts.user_id == node.user
+          - ansible_facts.default_ipv4.address == node.ip
+          - sudo_check.stdout | trim == '0'
+          - (ansible_facts.swaptotal_mb | int) == 0
+          - name_resolution.results | map(attribute='stdout') | map('split') | map('first') | list
+            == nodes | dict2items | map(attribute='value.ip') | list
+        quiet: true
+
+    - name: Verify MAC addresses, machine-ids and product UUIDs are unique across nodes
+      ansible.builtin.assert:
+        that:
+          - groups.k8s_cluster | map('extract', hostvars, 'report_mac') | unique | length == groups.k8s_cluster | length
+          - groups.k8s_cluster | map('extract', hostvars, 'report_machine_id') | unique | length == groups.k8s_cluster | length
+          - groups.k8s_cluster | map('extract', hostvars, 'report_product_uuid') | unique | length == groups.k8s_cluster | length
+        success_msg: "MAC addresses, machine-ids and product UUIDs are all unique"
+      run_once: true
+
+    - name: Node report
+      ansible.builtin.debug:
+        msg:
+          - "NODE        : {{ inventory_hostname | upper }} (hostname matches inventory)"
+          - "ADMIN USER  : {{ node.user | upper }} via SSH key {{ homelab_ssh_key }} — sudo OK"
+          - "IP / GW     : {{ ansible_facts.default_ipv4.address }}/{{ network_prefix }} via {{ ansible_facts.default_ipv4.gateway }}"
+          - "MAC         : {{ report_mac }} (detected in guest; VMware hardware not modified)"
+          - "SWAP        : {{ 'off' if (ansible_facts.swaptotal_mb | int) == 0 else 'ON!' }}"
+          - "KERNEL/OS   : {{ ansible_facts.kernel }} / {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}"
+          - "ROOT FS     : {{ (ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first).size_total | human_readable }}"

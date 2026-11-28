@@ -1,0 +1,43 @@
+---
+# Runs on the control plane: find workers that still need to join and, only if
+# there are any, create a short-lived token. Token and join command are never logged.
+
+- name: List nodes already registered in the cluster
+  ansible.builtin.command: kubectl get nodes -o jsonpath={.items[*].metadata.name}
+  register: registered_nodes_out
+  changed_when: false
+  become: false
+
+- name: Work out which workers need to join
+  ansible.builtin.set_fact:
+    registered_nodes: "{{ registered_nodes_out.stdout.split() }}"
+    workers_to_join: "{{ groups.workers | reject('in', registered_nodes_out.stdout.split()) | list }}"
+
+- name: Refuse to touch a worker whose API registration and local state disagree
+  ansible.builtin.assert:
+    that: (item in registered_nodes) == (hostvars[item].worker_locally_joined | bool)
+    fail_msg: >-
+      {{ item | upper }} is {{ 'registered in the API' if item in registered_nodes else 'not registered' }} but
+      /etc/kubernetes/kubelet.conf {{ 'exists' if hostvars[item].worker_locally_joined else 'is missing' }}.
+      Resolve manually (kubectl delete node / kubeadm reset) — not rejoining automatically.
+    quiet: true
+  loop: "{{ groups.workers }}"
+
+- name: Create a short-lived join token and print the join command
+  ansible.builtin.command: kubeadm token create --ttl 30m --description "kubernetes-homelab worker join" --print-join-command
+  register: join_command
+  changed_when: true
+  no_log: true
+  become: true
+  when: workers_to_join | length > 0
+
+- name: Extract the token and CA certificate hash (kept in memory only)
+  ansible.builtin.set_fact:
+    join_token: "{{ join_command.stdout | regex_findall('--token\\s+(\\S+)') | first }}"
+    join_ca_hash: "{{ join_command.stdout | regex_findall('--discovery-token-ca-cert-hash\\s+(\\S+)') | first }}"
+  no_log: true
+  when: workers_to_join | length > 0
+
+- name: Report join plan
+  ansible.builtin.debug:
+    msg: "Already registered: {{ registered_nodes | map('upper') | list }} — joining now: {{ workers_to_join | map('upper') | list }}"

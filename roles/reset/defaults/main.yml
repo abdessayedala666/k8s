@@ -1,0 +1,8 @@
+---
+reset_packages:
+  - kubelet
+  - kubeadm
+  - kubectl
+  - cri-tools
+  - kubernetes-cni
+  - containerd.io

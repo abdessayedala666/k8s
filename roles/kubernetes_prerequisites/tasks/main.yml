@@ -1,0 +1,120 @@
+---
+# kubernetes_prerequisites — apt, utilities, swap off (now + permanently),
+# overlay/br_netfilter (now + at boot), sysctls, firewall check, verification.
+
+- name: Update the apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Install required utilities
+  ansible.builtin.apt:
+    name: "{{ k8s_base_packages }}"
+    state: present
+  become: true
+
+# ---------------------------------------------------------------- swap
+- name: Disable swap immediately
+  ansible.builtin.command: swapoff -a
+  when: (ansible_facts.swaptotal_mb | int) > 0
+  changed_when: true
+  become: true
+
+- name: Disable swap permanently (comment out swap entries in /etc/fstab)
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(\s*[^#\s]+\s+\S+\s+swap\s+.*)$'
+    replace: '# \1  # disabled by kubernetes-homelab: Kubernetes requires swap off'
+    backup: true
+  become: true
+  notify: Reload systemd
+
+# ---------------------------------------------------------------- modules
+- name: Load overlay and br_netfilter at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/kubernetes.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (kubernetes-homelab)
+      {% for m in k8s_kernel_modules %}
+      {{ m }}
+      {% endfor %}
+  become: true
+
+- name: Load overlay and br_netfilter now
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ k8s_kernel_modules }}"
+  become: true
+
+# ---------------------------------------------------------------- sysctl
+- name: Configure Kubernetes networking sysctls (persisted in /etc/sysctl.d)
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-kubernetes.conf
+    reload: true
+    state: present
+  loop: "{{ k8s_sysctl | dict2items }}"
+  become: true
+
+- name: Apply pending handlers (systemd reload after fstab change)
+  ansible.builtin.meta: flush_handlers
+
+# ---------------------------------------------------------------- firewall
+- name: Check the host firewall (ufw) — never disabled by this playbook
+  ansible.builtin.command: ufw status
+  register: ufw_status
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Open the Kubernetes ports in ufw (only when ufw is active)
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.port }}"
+    proto: "{{ item.proto }}"
+    from_ip: "{{ network_cidr }}"
+    comment: "kubernetes-homelab {{ item.what }}"
+  loop: "{{ k8s_firewall_ports[node.role] + k8s_firewall_ports.common }}"
+  loop_control:
+    label: "{{ item.port }}/{{ item.proto }} {{ item.what }}"
+  when: "'Status: active' in ufw_status.stdout"
+  become: true
+
+- name: Report firewall status
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname | upper }}: ufw is
+      {{ 'ACTIVE — Kubernetes ports allowed from ' ~ network_cidr if 'Status: active' in ufw_status.stdout
+         else 'inactive (no host firewall rules needed; left unchanged)' }}
+
+# ---------------------------------------------------------------- verify
+- name: Re-read swap facts
+  ansible.builtin.setup:
+    filter: [ansible_swaptotal_mb]
+
+- name: Check that the kernel modules are loaded
+  ansible.builtin.stat:
+    path: "/sys/module/{{ item }}"
+  loop: "{{ k8s_kernel_modules }}"
+  register: module_state
+
+- name: Read the live sysctl values
+  ansible.builtin.slurp:
+    src: "/proc/sys/{{ item.key | replace('.', '/') }}"
+  loop: "{{ k8s_sysctl | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: sysctl_live
+
+- name: Verify swap, modules and sysctls
+  ansible.builtin.assert:
+    that:
+      - (ansible_facts.swaptotal_mb | int) == 0
+      - module_state.results | map(attribute='stat.exists') | min
+      - sysctl_live.results | map(attribute='content') | map('b64decode') | map('trim') | unique | list == ['1']
+    fail_msg: "Kubernetes prerequisites are not satisfied on {{ inventory_hostname }}"
+    success_msg: "{{ inventory_hostname | upper }}: swap off, {{ k8s_kernel_modules | join(' + ') }} loaded, sysctls = 1"

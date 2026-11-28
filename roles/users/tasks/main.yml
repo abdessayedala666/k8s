@@ -1,0 +1,107 @@
+---
+# users — final admin account per node (username == hostname), its password,
+# sudo rights and the homelab SSH key. The installer account is only removed
+# when explicitly requested AND after the new account has been verified.
+
+- name: Hostname
+  ansible.builtin.import_tasks: hostname.yml
+
+- name: Ensure the admin account exists with the requested password and sudo rights
+  ansible.builtin.user:
+    name: "{{ node.user }}"
+    shell: /bin/bash
+    create_home: true
+    groups: "{{ admin_groups }}"
+    append: true
+    password: "{{ vault_user_passwords[inventory_hostname] | password_hash('sha512', vault_password_salts[inventory_hostname]) }}"
+    update_password: always
+  become: true
+  no_log: true
+
+- name: Install the homelab public key for the admin account
+  ansible.posix.authorized_key:
+    user: "{{ node.user }}"
+    key: "{{ lookup('ansible.builtin.file', (homelab_ssh_key | expanduser) ~ '.pub') }}"
+    state: present
+  become: true
+
+- name: Verify key-based SSH login as the admin account from WSL2
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -i
+      - "{{ homelab_ssh_key | expanduser }}"
+      - -o
+      - BatchMode=yes
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - PasswordAuthentication=no
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - StrictHostKeyChecking=accept-new
+      - -o
+      - "UserKnownHostsFile={{ homelab_known_hosts | expanduser }}"
+      - "{{ node.user }}@{{ ansible_host }}"
+      - id -un
+  register: admin_key_login
+  changed_when: false
+  failed_when: admin_key_login.rc != 0 or (admin_key_login.stdout | trim) != node.user
+  retries: 3
+  delay: 3
+  until: admin_key_login.rc == 0
+  delegate_to: localhost
+  become: false
+
+- name: Switch the Ansible connection to the admin account (key authentication)
+  ansible.builtin.set_fact:
+    ansible_user: "{{ node.user }}"
+    ansible_password: ""
+    ansible_become_password: "{{ vault_user_passwords[inventory_hostname] }}"
+    homelab_auth: key
+  no_log: true
+
+- name: Drop the previous (installer account) connection
+  ansible.builtin.meta: reset_connection
+
+- name: Verify Ansible now logs in as the admin account
+  ansible.builtin.command: id -un
+  register: whoami_admin
+  changed_when: false
+  become: false
+  failed_when: (whoami_admin.stdout | trim) != node.user
+
+- name: Verify sudo with the admin account's new password
+  ansible.builtin.command: id -u
+  register: whoami_root
+  changed_when: false
+  become: true
+  failed_when: (whoami_root.stdout | trim) != '0'
+
+- name: Mark key login + sudo as verified (gates disabling SSH password auth)
+  ansible.builtin.set_fact:
+    homelab_key_login_verified: true
+
+- name: Console auto-login on tty1
+  ansible.builtin.import_tasks: console_autologin.yml
+  tags: [autologin]
+
+- name: Remove the installer account (opt-in, never the admin account itself)
+  when:
+    - remove_bootstrap_user | bool
+    - node.user != bootstrap_user
+    - homelab_key_login_verified | bool
+  become: true
+  block:
+    - name: End remaining sessions of the installer account
+      ansible.builtin.command: loginctl terminate-user {{ bootstrap_user }}
+      register: terminate_user
+      changed_when: terminate_user.rc == 0
+      failed_when: false
+
+    - name: Delete the installer account and its home directory
+      ansible.builtin.user:
+        name: "{{ bootstrap_user }}"
+        state: absent
+        remove: true

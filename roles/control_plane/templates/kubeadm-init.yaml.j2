@@ -1,0 +1,31 @@
+# Managed by Ansible (kubernetes-homelab) — kubeadm {{ kubernetes_version }}
+apiVersion: {{ kubeadm_api_version }}
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: {{ api_advertise_address }}
+  bindPort: {{ api_port }}
+nodeRegistration:
+  name: {{ inventory_hostname }}
+  criSocket: {{ cri_socket }}
+  kubeletExtraArgs:
+    - name: node-ip
+      value: "{{ node.ip }}"
+---
+apiVersion: {{ kubeadm_api_version }}
+kind: ClusterConfiguration
+clusterName: {{ cluster_name }}
+kubernetesVersion: v{{ kubernetes_version }}
+controlPlaneEndpoint: "{{ api_advertise_address }}:{{ api_port }}"
+networking:
+  podSubnet: {{ pod_network_cidr }}
+  serviceSubnet: {{ service_cidr }}
+  dnsDomain: cluster.local
+apiServer:
+  certSANs:
+    - {{ api_advertise_address }}
+    - {{ inventory_hostname }}
+    - {{ inventory_hostname }}.{{ network_dns_search[0] }}
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd

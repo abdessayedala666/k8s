@@ -1,0 +1,4 @@
+# Controller (WSL2) Python requirements — installed by scripts/setup-controller.sh
+ansible>=15,<16        # ships ansible-core 2.22 + community collections
+passlib>=1.7           # password_hash() on Python >= 3.13 (crypt module removed)
+pyyaml>=6

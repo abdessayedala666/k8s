@@ -1,0 +1,17 @@
+---
+# reset — undo everything the two build parts create, leaving each node like a
+# fresh machine that is merely reachable over SSH:
+#   cluster layer : kubeadm reset, Kubernetes + containerd packages, repos, keys,
+#                   CNI/Flannel state, iptables rules, kubeconfigs, demo files
+#   prep layer    : swap back on, kernel-module and sysctl drop-ins removed
+# KEPT (access layer): admin users, SSH keys + hardening, hostnames, static IPs,
+# /etc/hosts, machine identity, console auto-login.
+
+- name: Cluster layer
+  ansible.builtin.import_tasks: cluster.yml
+
+- name: Kubernetes-prerequisites layer
+  ansible.builtin.import_tasks: prerequisites.yml
+
+- name: Verify the reset
+  ansible.builtin.import_tasks: verify.yml

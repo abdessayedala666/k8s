@@ -1,0 +1,46 @@
+---
+# Fallback used only when TCP/22 does not answer: install and start OpenSSH from
+# INSIDE the guest through VMware Tools (vmrun runScriptInGuest), authenticated as
+# the installer account. The password is passed to vmrun on its command line (it
+# is briefly visible in the Windows process list) and is never logged.
+
+- name: Install and start OpenSSH via VMware Tools guest operations
+  ansible.builtin.command:
+    argv:
+      - "{{ vmrun_path }}"
+      - -T
+      - "{{ vmrun_host_type }}"
+      - -gu
+      - "{{ bootstrap_user }}"
+      - -gp
+      - "{{ vault_bootstrap_password }}"
+      - runScriptInGuest
+      - "{{ node.vmx }}"
+      - /bin/bash
+      - >-
+        printf '%s\n' {{ vault_bootstrap_password | quote }} | sudo -S -p '' sh -c
+        'export DEBIAN_FRONTEND=noninteractive; apt-get update -q && apt-get install -y -q openssh-server
+        && systemctl enable --now ssh.socket'
+    chdir: /mnt/c
+  register: guest_ops_result
+  failed_when: false
+  changed_when: guest_ops_result.rc == 0
+  no_log: true
+  delegate_to: localhost
+  become: false
+
+- name: Fail clearly if the guest operation failed
+  ansible.builtin.fail:
+    msg: >-
+      Could not install OpenSSH through VMware Tools on {{ inventory_hostname }} (vmrun rc={{ guest_ops_result.rc }}).
+      Check the installer username/password in vault/secrets.yml, or log in on the VM console and run:
+      sudo apt install -y openssh-server
+  when: guest_ops_result.rc != 0
+
+- name: Wait for SSH to answer
+  ansible.builtin.wait_for:
+    host: "{{ bootstrap_address }}"
+    port: 22
+    timeout: 180
+  delegate_to: localhost
+  become: false

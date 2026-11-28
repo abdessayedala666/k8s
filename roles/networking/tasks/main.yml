@@ -1,0 +1,240 @@
+---
+# networking — static IPv4 on the primary interface, applied in two stages so the
+# SSH session is never cut off:
+#   stage 1: add the static address NEXT TO the DHCP lease, reconnect to it
+#   stage 2: switch DHCP off, set gateway + DNS
+# Existing netplan files are backed up once and left untouched; our file
+# (60-homelab-static.yaml) overrides them because netplan merges in lexical order.
+
+- name: Identify the primary interface and its MAC address
+  ansible.builtin.set_fact:
+    primary_interface: "{{ ansible_facts.default_ipv4.interface }}"
+    primary_mac: "{{ ansible_facts.default_ipv4.macaddress | lower }}"
+
+- name: Report the detected interface (VMware hardware is never modified)
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname | upper }}: interface {{ primary_interface }}, MAC {{ primary_mac }}"
+
+- name: Find existing netplan files
+  ansible.builtin.find:
+    paths: /etc/netplan
+    patterns: ["*.yaml", "*.yml"]
+  register: netplan_files
+  become: true
+
+- name: Read existing netplan files
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ netplan_files.files | rejectattr('path', 'equalto', netplan_file) | list }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: netplan_contents
+  become: true
+
+- name: Collect interface definitions from the existing netplan files
+  ansible.builtin.set_fact:
+    netplan_existing_ids: >-
+      {{ (netplan_existing_ids | default([])) +
+         ((((item.content | b64decode | from_yaml) | default({}, true)).get('network', {}) | default({}, true)).get('ethernets', {})
+           | default({}, true) | list) }}
+  loop: "{{ netplan_contents.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Refuse to continue if existing netplan files define other ethernet interfaces
+  ansible.builtin.assert:
+    that: (netplan_existing_ids | default([]) | difference([primary_interface]) | length) == 0
+    fail_msg: >-
+      Existing netplan files define {{ netplan_existing_ids }}; expected only {{ primary_interface }}.
+      Review /etc/netplan on {{ inventory_hostname }} manually — nothing was changed.
+    quiet: true
+
+- name: Check for an existing netplan backup
+  ansible.builtin.stat:
+    path: "{{ netplan_backup_dir }}"
+  register: netplan_backup
+  become: true
+
+- name: Back up the original netplan configuration (first run only)
+  when: not netplan_backup.stat.exists
+  become: true
+  block:
+    - name: Create the backup directory
+      ansible.builtin.file:
+        path: "{{ netplan_backup_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy original netplan files to the backup directory
+      ansible.builtin.copy:
+        src: "{{ item.path }}"
+        dest: "{{ netplan_backup_dir }}/{{ item.path | basename }}.orig"
+        remote_src: true
+        mode: "0600"
+      loop: "{{ netplan_files.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+- name: Check for cloud-init
+  ansible.builtin.stat:
+    path: /etc/cloud/cloud.cfg.d
+  register: cloud_cfg_dir
+
+- name: Stop cloud-init from regenerating the network configuration
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-homelab-network.cfg
+    mode: "0644"
+    content: |
+      # Managed by Ansible (kubernetes-homelab)
+      network: {config: disabled}
+  become: true
+  when: cloud_cfg_dir.stat.exists
+
+# ---------------------------------------------------------------- stage 1
+- name: "Stage 1: add the static address alongside DHCP"
+  when: node.ip not in ansible_facts.all_ipv4_addresses
+  become: true
+  block:
+    - name: "Stage 1: write netplan file (DHCP + static)"
+      ansible.builtin.template:
+        src: netplan-static.yaml.j2
+        dest: "{{ netplan_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+      vars:
+        netplan_keep_dhcp: true
+
+    - name: "Stage 1: validate netplan configuration"
+      ansible.builtin.command: netplan generate
+      changed_when: false
+
+    - name: "Stage 1: apply netplan (in the background)"
+      ansible.builtin.command: netplan apply
+      async: 60
+      poll: 0
+      register: stage1_apply
+      changed_when: true
+
+    - name: "Stage 1: wait until the static address answers on SSH"
+      ansible.builtin.wait_for:
+        host: "{{ node.ip }}"
+        port: 22
+        timeout: 90
+      delegate_to: localhost
+      become: false
+
+    - name: "Stage 1: reconnect through the static address"
+      ansible.builtin.set_fact:
+        ansible_host: "{{ node.ip }}"
+
+    - name: "Stage 1: wait for the connection on the static address"
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    - name: "Stage 1: confirm netplan apply finished successfully"
+      ansible.builtin.async_status:
+        jid: "{{ stage1_apply.ansible_job_id }}"
+      register: stage1_result
+      until: stage1_result.finished
+      retries: 12
+      delay: 5
+
+  rescue:
+    - name: "Stage 1 failed: talk to the original DHCP address again"
+      ansible.builtin.set_fact:
+        ansible_host: "{{ bootstrap_address | default(ansible_host) }}"
+
+    - name: "Stage 1 failed: remove the new netplan file"
+      ansible.builtin.file:
+        path: "{{ netplan_file }}"
+        state: absent
+
+    - name: "Stage 1 failed: re-apply the original configuration"
+      ansible.builtin.command: netplan apply
+      changed_when: true
+
+    - name: "Stage 1 failed: stop"
+      ansible.builtin.fail:
+        msg: "Static IP stage 1 failed on {{ inventory_hostname }}; original network configuration restored."
+
+# ---------------------------------------------------------------- stage 2
+- name: "Stage 2: static address only (DHCP off), gateway and DNS"
+  ansible.builtin.template:
+    src: netplan-static.yaml.j2
+    dest: "{{ netplan_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    netplan_keep_dhcp: false
+  become: true
+  register: stage2_file
+
+- name: "Stage 2: apply"
+  when: stage2_file is changed
+  become: true
+  block:
+    - name: "Stage 2: validate netplan configuration"
+      ansible.builtin.command: netplan generate
+      changed_when: false
+
+    - name: "Stage 2: apply netplan (in the background)"
+      ansible.builtin.command: netplan apply
+      async: 60
+      poll: 0
+      register: stage2_apply
+      changed_when: true
+
+    - name: "Stage 2: wait for the connection on the static address"
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 120
+
+    - name: "Stage 2: confirm netplan apply finished successfully"
+      ansible.builtin.async_status:
+        jid: "{{ stage2_apply.ansible_job_id }}"
+      register: stage2_result
+      until: stage2_result.finished
+      retries: 12
+      delay: 5
+
+# ---------------------------------------------------------------- /etc/hosts
+- name: Remove the 127.0.1.1 hostname alias (the node now has a permanent IP)
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s'
+    state: absent
+    backup: true
+  become: true
+
+- name: Add every cluster node to /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    insertafter: '^127\.0\.0\.1\s'
+    marker: "# {mark} kubernetes-homelab nodes (managed by Ansible)"
+    block: |
+      {% for name, n in nodes.items() %}
+      {{ n.ip }} {{ name }}.{{ network_dns_search[0] }} {{ name }}
+      {% endfor %}
+    backup: true
+  become: true
+
+# ---------------------------------------------------------------- verify
+- name: Refresh network facts
+  ansible.builtin.setup:
+    gather_subset: [network]
+
+- name: Verify the static address, gateway and that the DHCP lease is gone
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.default_ipv4.address == node.ip
+      - ansible_facts.default_ipv4.gateway == network_gateway
+      - ansible_facts[primary_interface].ipv4.address == node.ip
+      - (ansible_facts[primary_interface].ipv4_secondaries | default([])) | length == 0
+    fail_msg: "Network verification failed on {{ inventory_hostname }}: {{ ansible_facts.default_ipv4 }}"
+    success_msg: "{{ inventory_hostname | upper }}: {{ node.ip }}/{{ network_prefix }} via {{ network_gateway }}"
+
+- name: Verify DNS resolution through the VMware NAT DNS proxy
+  ansible.builtin.command: getent ahostsv4 archive.ubuntu.com
+  changed_when: false

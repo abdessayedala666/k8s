@@ -1,0 +1,93 @@
+---
+# Deploy and test the NGINX demo: 3 replicas + NodePort Service.
+# Tests: rollout, readyReplicas, ClusterIP from master, in-cluster DNS from a pod,
+# NodePort on every node from the WSL2 controller.
+
+- name: Render the NGINX demo manifest
+  ansible.builtin.template:
+    src: nginx-demo.yaml.j2
+    dest: "/home/{{ node.user }}/nginx-demo.yaml"
+    mode: "0644"
+
+- name: Apply the NGINX demo
+  ansible.builtin.command: kubectl apply -f /home/{{ node.user }}/nginx-demo.yaml
+  register: nginx_apply
+  changed_when: nginx_apply.stdout is search('(created|configured)')
+
+- name: Wait for the NGINX rollout
+  ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} rollout status deployment/nginx --timeout=300s
+  changed_when: false
+
+- name: Read the Deployment status
+  ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} get deployment nginx -o jsonpath={.status.readyReplicas}
+  register: nginx_ready
+  changed_when: false
+
+- name: Verify all replicas are Ready
+  ansible.builtin.assert:
+    that: (nginx_ready.stdout | int) == nginx_demo_replicas
+    success_msg: "NGINX: {{ nginx_ready.stdout }}/{{ nginx_demo_replicas }} replicas Ready"
+
+- name: Get the Service ClusterIP
+  ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} get service nginx -o jsonpath={.spec.clusterIP}
+  register: nginx_cluster_ip
+  changed_when: false
+
+- name: HTTP test via the ClusterIP from master (kube-proxy)
+  ansible.builtin.uri:
+    url: "http://{{ nginx_cluster_ip.stdout }}/"
+    return_content: true
+  register: clusterip_test
+  failed_when: clusterip_test.status != 200 or 'Welcome to nginx' not in clusterip_test.content
+
+- name: Remove a leftover DNS test pod from an interrupted run
+  ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} delete pod dns-http-test --ignore-not-found --wait=true
+  register: leftover_pod
+  changed_when: "'deleted' in leftover_pod.stdout"
+
+# Not `kubectl run --rm -i`: with a cached image the container can finish before
+# kubectl attaches and the output is lost. Run → wait for Succeeded → read logs.
+- name: HTTP test from a pod via cluster DNS (CoreDNS + Flannel)
+  block:
+    - name: Start a one-shot test pod that fetches the Service by its DNS name
+      ansible.builtin.command: >-
+        kubectl -n {{ nginx_demo_namespace }} run dns-http-test --restart=Never
+        --image=busybox:1.37 --command -- wget -qO- http://nginx.{{ nginx_demo_namespace }}.svc.cluster.local/
+      changed_when: false
+
+    - name: Wait for the test pod to complete
+      ansible.builtin.command: >-
+        kubectl -n {{ nginx_demo_namespace }} wait pod/dns-http-test
+        --for=jsonpath={.status.phase}=Succeeded --timeout=180s
+      changed_when: false
+
+    - name: Read the test pod output
+      ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} logs pod/dns-http-test
+      register: dns_test
+      changed_when: false
+      failed_when: "'Welcome to nginx' not in dns_test.stdout"
+  always:
+    - name: Remove the test pod
+      ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} delete pod dns-http-test --ignore-not-found
+      changed_when: false
+
+- name: HTTP test via the NodePort on every node, from the WSL2 controller
+  ansible.builtin.uri:
+    url: "http://{{ item.value.ip }}:{{ nginx_demo_nodeport }}/"
+    return_content: true
+  loop: "{{ nodes | dict2items }}"
+  loop_control:
+    label: "{{ item.value.ip }}:{{ nginx_demo_nodeport }}"
+  register: nodeport_test
+  failed_when: nodeport_test.status != 200 or 'Welcome to nginx' not in nodeport_test.content
+  delegate_to: localhost
+  become: false
+
+- name: Show where the replicas run
+  ansible.builtin.command: kubectl -n {{ nginx_demo_namespace }} get pods,svc -o wide
+  register: nginx_pods
+  changed_when: false
+
+- name: NGINX report
+  ansible.builtin.debug:
+    msg: "{{ nginx_pods.stdout_lines + ['ClusterIP ' ~ nginx_cluster_ip.stdout ~ ': HTTP 200', 'Pod -> nginx.' ~ nginx_demo_namespace ~ '.svc.cluster.local: HTTP OK', 'NodePort ' ~ nginx_demo_nodeport ~ ' on all 3 node IPs from WSL2: HTTP 200'] }}"

@@ -1,0 +1,11 @@
+# Managed by Ansible (kubernetes-homelab) — do not edit by hand.
+# sshd reads sshd_config.d/*.conf in lexical order and the FIRST value of each
+# keyword wins, so this file takes precedence over 50-cloud-init.conf.
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication {{ 'no' if (ssh_disable_password_auth | bool and homelab_key_login_verified | default(false) | bool) else 'yes' }}
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+X11Forwarding no
+ClientAliveInterval 300
+ClientAliveCountMax 2

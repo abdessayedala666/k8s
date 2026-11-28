@@ -1,0 +1,81 @@
+---
+# VMware Workstation part of the bootstrap (skipped when manage_vmware: false).
+
+- name: Resolve the WSL path of the VMX file (path comes from group_vars, never guessed)
+  ansible.builtin.command:
+    argv: [wslpath, -u, "{{ node.vmx }}"]
+  register: vmx_wsl
+  changed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Verify the VMX file exists
+  ansible.builtin.stat:
+    path: "{{ vmx_wsl.stdout }}"
+  register: vmx_stat
+  delegate_to: localhost
+  become: false
+
+- name: Fail if the VMX file is missing
+  ansible.builtin.assert:
+    that: vmx_stat.stat.exists
+    fail_msg: "VMX not found: {{ node.vmx }} — fix nodes.{{ inventory_hostname }}.vmx in group_vars/all.yml"
+    quiet: true
+
+- name: List running VMs
+  ansible.builtin.command:
+    argv: ["{{ vmrun_path }}", -T, "{{ vmrun_host_type }}", list]
+    chdir: /mnt/c                     # vmrun.exe refuses \\wsl$ working directories
+  register: vmrun_list
+  changed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Record power state
+  ansible.builtin.set_fact:
+    vm_was_running: "{{ (node.vmx | lower) in (vmrun_list.stdout_lines | map('trim') | map('lower') | list) }}"
+
+- name: Start the VM with vmrun (skipped when already running)
+  ansible.builtin.command:
+    argv: ["{{ vmrun_path }}", -T, "{{ vmrun_host_type }}", start, "{{ node.vmx }}", "{{ vm_start_mode }}"]
+    chdir: /mnt/c
+  when: not vm_was_running
+  timeout: 600                        # a pending VMware dialog must not hang the run forever
+  delegate_to: localhost
+  become: false
+
+- name: Wait for VMware Tools to report "running"
+  ansible.builtin.command:
+    argv: ["{{ vmrun_path }}", -T, "{{ vmrun_host_type }}", checkToolsState, "{{ node.vmx }}"]
+    chdir: /mnt/c
+  register: tools_state
+  until: tools_state.stdout | trim == 'running'
+  retries: "{{ vm_tools_wait_retries }}"
+  delay: 5
+  changed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Probe the static address for SSH before asking VMware Tools for the IP
+  ansible.builtin.command:
+    argv: [timeout, "3", bash, -c, "</dev/tcp/{{ node.ip }}/22"]
+  register: vm_static_probe
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+
+- name: Discover the current guest IPv4 address through VMware Tools
+  ansible.builtin.command:
+    argv: ["{{ vmrun_path }}", -T, "{{ vmrun_host_type }}", getGuestIPAddress, "{{ node.vmx }}"]
+    chdir: /mnt/c
+  register: guest_ip
+  until: >-
+    guest_ip.rc == 0 and
+    (guest_ip.stdout | trim).startswith(network_cidr.split('/')[0].rsplit('.', 1)[0] ~ '.')
+  retries: "{{ vm_ip_wait_retries }}"
+  delay: 5
+  changed_when: false
+  when: vm_static_probe.rc != 0
+  delegate_to: localhost
+  become: false

@@ -1,0 +1,38 @@
+---
+# worker_join — join a worker with the token/hash generated on the control plane.
+# Never re-joins a node that is already joined or registered.
+
+- name: Join the worker to the cluster
+  when: inventory_hostname in hostvars[control_plane_host].workers_to_join
+  become: true
+  block:
+    - name: Write a temporary kubeadm join configuration (root-only, contains the token)
+      ansible.builtin.template:
+        src: kubeadm-join.yaml.j2
+        dest: /etc/kubernetes/kubeadm-join.yaml
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: kubeadm join
+      ansible.builtin.command: kubeadm join --config /etc/kubernetes/kubeadm-join.yaml
+      register: kubeadm_join
+      changed_when: true
+
+    - name: Show the end of the kubeadm join output
+      ansible.builtin.debug:
+        var: kubeadm_join.stdout_lines[-6:]
+
+  always:
+    - name: Remove the temporary join configuration
+      ansible.builtin.file:
+        path: /etc/kubernetes/kubeadm-join.yaml
+        state: absent
+
+- name: Verify the kubelet is running
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: started
+    enabled: true
+  become: true

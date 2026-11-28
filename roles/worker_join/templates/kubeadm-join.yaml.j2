@@ -1,0 +1,15 @@
+# Managed by Ansible (kubernetes-homelab) — temporary, deleted right after the join.
+apiVersion: {{ kubeadm_api_version }}
+kind: JoinConfiguration
+discovery:
+  bootstrapToken:
+    apiServerEndpoint: "{{ api_advertise_address }}:{{ api_port }}"
+    token: "{{ hostvars[control_plane_host].join_token }}"
+    caCertHashes:
+      - "{{ hostvars[control_plane_host].join_ca_hash }}"
+nodeRegistration:
+  name: {{ inventory_hostname }}
+  criSocket: {{ cri_socket }}
+  kubeletExtraArgs:
+    - name: node-ip
+      value: "{{ node.ip }}"
